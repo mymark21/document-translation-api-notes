@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="index, follow">
+<title>Batch Document Translation: Engineering Notes on Rate Limits, Retries and Language Expansion</title>
+<meta name="description" content="Practical engineering notes for running document translation in bulk: rate limiting, 429 backoff, idempotent retries, async job patterns, timeouts, and how language length expansion breaks layout and budgets.">
+<style>
+:root{--ink:#1b1b1b;--muted:#5a6472;--accent:#0b5fff;--code:#f4f6f9;--border:#e3e8ef;}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.68;color:var(--ink);background:#fff;}
+.wrap{max-width:780px;margin:0 auto;padding:34px 20px 70px;}
+h1{font-size:1.95rem;line-height:1.24;margin:0 0 10px;}
+h2{font-size:1.34rem;margin:34px 0 10px;}
+h3{font-size:1.08rem;margin:22px 0 8px;}
+p,li{font-size:1.02rem;}
+a{color:var(--accent);text-decoration:none;}
+a:hover{text-decoration:underline;}
+.meta{color:var(--muted);font-size:.92rem;margin:0 0 22px;}
+table{border-collapse:collapse;width:100%;margin:18px 0;font-size:.93rem;display:block;overflow-x:auto;}
+th,td{border:1px solid var(--border);padding:9px 11px;text-align:left;vertical-align:top;}
+th{background:var(--code);font-weight:600;}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:.9em;}
+ul,ol{padding-left:23px;}
+li{margin:5px 0;}
+.tip{background:#f0f6ff;border-left:4px solid var(--accent);padding:13px 17px;border-radius:0 8px 8px 0;margin:20px 0;}
+footer{margin-top:44px;padding-top:16px;border-top:1px solid var(--border);color:var(--muted);font-size:.9rem;}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Batch Document Translation: Rate Limits, Retries and Language Expansion</h1>
+<p class="meta">Engineering notes from running document translation at scale — the parts that fail after the API call succeeds.</p>
+
+<p>Translating a single document is a request. Translating thousands — across formats, languages and deadlines — is a small distributed system. The translation quality is usually good enough; the failures cluster around throughput, partial failures, timeouts, and the fact that translated text is a different size than the source. These notes collect the practical lessons: how to stay under quotas, how to retry safely, and how language expansion quietly breaks both layouts and budgets.</p>
+
+<h2>1. Model the work as async jobs, not request/response</h2>
+<p>Documents are slow: a native PDF takes seconds, a scanned file needs OCR and can take minutes, and large batches run for hours. A synchronous HTTP call that blocks until every file is done will time out. Use the standard asynchronous pattern:</p>
+<ol>
+<li><strong>Submit</strong> a file (or a page range) and receive a job ID.</li>
+<li><strong>Poll</strong> the job status, or receive a webhook on completion.</li>
+<li><strong>Download</strong> the translated artifact and verify it (page count, file size, that it opens).</li>
+</ol>
+<p>Put a queue between ingestion and the translation/OCR/render stages so a spike in uploads does not overwhelm any one step. Keep a per-file manifest: source hash, target language, job ID, stage, attempts and final status. The manifest is what makes a crashed batch resumable instead of restarting from zero.</p>
+
+<h2>2. Rate limits and 429 handling</h2>
+<p>Translation, OCR and storage endpoints enforce quotas (requests, characters, concurrent jobs or pages). Exceeding them returns <code>429</code> or <code>503</code>. Handle them consistently:</p>
+<ul>
+<li>Honor <code>Retry-After</code> when the server provides it.</li>
+<li>Otherwise use <strong>exponential backoff with full jitter</strong> so retries do not synchronize into a thundering herd.</li>
+<li>Cap <strong>concurrency</strong> with a token bucket or worker pool sized to the limit; client-side throttling prevents most 429s.</li>
+<li>OCR and translation often have separate meters and limits — track them independently.</li>
+<li>Do not retry non-retryable <code>4xx</code> errors (bad format, too large, auth, invalid language); route them to a dead-letter queue.</li>
+</ul>
+
+<h2>3. Retries and idempotency</h2>
+<p>Retrying a timeout is only safe if the operation is <strong>idempotent</strong>; a "failed" call may have succeeded, and a blind retry can translate and bill the same document twice.</p>
+<ul>
+<li>Hash source file + language + settings as an idempotency key so re-submission returns the existing job.</li>
+<li>Persist the remote <strong>job ID</strong> first; after a crash, query status instead of re-uploading.</li>
+<li>Bound retries (5–8), then move exhausted jobs to a dead-letter queue.</li>
+<li>Make local state writes atomic (temp file then rename) so an interruption never leaves a "completed" marker without the artifact.</li>
+</ul>
+
+<h2>4. Timeouts, file size and scanned documents</h2>
+<p>Set connect/read timeouts separately and make them generous for document jobs, but never infinite. Chunk large files by page ranges where the API allows it, and treat scanned/OCR files as a slower class with longer timeouts and lower concurrency. Validate limits up front — file size, page count, supported formats and language codes — so obviously-invalid jobs fail fast instead of occupying a worker.</p>
+
+<h2>5. Language expansion: the hidden layout and cost variable</h2>
+<p>Translated text is rarely the same length as the English source. This matters because PDFs and fixed-layout files have rigid boxes: expansion causes overflow, clipping and extra pages, while contraction leaves awkward whitespace. The following are rough planning ranges for <strong>Indo-European translations from English</strong>; real values vary widely by content, domain, sentence structure and translator, so treat them as estimates, not guarantees:</p>
+<table>
+<thead>
+<tr><th>Target language / family</th><th>Typical length change vs. English</th><th>Layout note</th></tr>
+</thead>
+<tbody>
+<tr><td>German, Finnish, Russian</td><td>Longer words/text, roughly +15–35%</td><td>Highest overflow risk; leave box slack, enable auto-shrink</td></tr>
+<tr><td>French, Spanish, Portuguese, Italian</td><td>About +10–25%</td><td>Common overflow in table cells and buttons</td></tr>
+<tr><td>Chinese, Japanese, Korean (CJK)</td><td>Often more compact in word/character count, but full-width glyphs and different line-breaking</td><td>Requires embedded CJK fonts; no word spaces, so wrapping rules differ</td></tr>
+<tr><td>Arabic, Hebrew</td><td>Similar to slightly longer; right-to-left</td><td>Needs RTL layout and font shaping support</td></tr>
+</tbody>
+</table>
+<p>Expansion also affects <strong>cost</strong>: many APIs bill by character, token or page count, and a +30% target language increases both processed volume and rendered pages. Design templates with flexible boxes, allow font auto-fit and reflow, and budget per language rather than per source word. For fixed-format output, redact-and-overlay with shrink-to-fit is more reliable than expecting reflow to preserve pagination.</p>
+
+<div class="tip"><strong>Buy vs. build:</strong> all of the above — OCR for scans, layout-preserving re-injection, batching, retries and target-language fonts — is infrastructure you own and maintain if you build on raw APIs. Hosted document translators absorb much of it. <a href="https://translatormax.com">Translator Max</a> provides batch AI document translation with layout preservation, built-in OCR for scanned files and 65+ languages, which is the lower-ops option when you need translated files rather than raw API responses. For very high volume or custom pipelines, a hybrid (hosted for standard files, DIY APIs for special cases) is common.</div>
+
+<h2>6. Cost, consistency and observability</h2>
+<ul>
+<li><strong>Cache and deduplicate:</strong> reuse translation memory and a glossary; identical or repeated segments (boilerplate, headers) should not be re-translated or re-billed.</li>
+<li><strong>Log per file and per stage:</strong> status, latency, page/character counts, retry count and error category. Aggregate metrics reveal whether failures are quota, format or OCR quality issues.</li>
+<li><strong>Verify outputs:</strong> check the artifact downloads, opens, has the expected page count and contains target-language text before marking a job done.</li>
+<li><strong>Separate translatable from protected content:</strong> keep numbers, codes, URLs and placeholders masked so retries and re-translation do not corrupt them.</li>
+</ul>
+
+<h2>7. A minimal pre-flight checklist</h2>
+<ul>
+<li>Async submit/poll/download with job IDs persisted.</li>
+<li>Client-side concurrency cap + exponential backoff with jitter; honor <code>Retry-After</code>.</li>
+<li>Idempotency keys/content hashes; bounded retries; dead-letter queue.</li>
+<li>Per-language expansion budget and layout slack; embedded target fonts.</li>
+<li>Content-addressed cache, glossary and translation memory.</li>
+<li>Per-file manifest and output verification so batches resume cleanly.</li>
+</ul>
+
+<footer>
+<p>Free self-contained engineering reference, MIT-licensed. For a hosted batch document translation workflow with layout and OCR handled for you, see <a href="https://translatormax.com">Translator Max</a>.</p>
+</footer>
+</div>
+</body>
+</html>
